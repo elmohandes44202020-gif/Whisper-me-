@@ -7,6 +7,7 @@ Starter project for a private, one-to-one text chat: a FastAPI backend for Faabl
 - `main.py`, `requirements.txt`, `runtime.txt`, `Procfile`, and `faable.json` for the Faable Python buildpack.
 - PostgreSQL-backed users and encrypted message records. Local development can use SQLite.
 - Username/password accounts; optional invite-only registration through `REGISTRATION_CODE`.
+- Sent/delivered/read receipts and last-seen/online presence. This build does not include push notifications while the app is closed.
 - Android app source under `android/`, plus a GitHub Actions workflow that builds an installable debug APK.
 - The app asks for your deployed server URL the first time it opens; you do **not** need to rebuild it for your Faable URL.
 
@@ -84,9 +85,10 @@ For the Android emulator, the local API URL is `http://10.0.2.2:8000`; the app o
 ## API overview
 
 - `POST /api/auth/register` and `POST /api/auth/login`
-- `GET /api/me`, `PUT /api/me/public-key`
+- `GET /api/me`, `PUT /api/me/public-key`, and `POST /api/presence`
 - `GET /api/users/by-username/{username}`
 - `GET /api/chats` and `GET /api/chats/{peer_id}/messages?after_id=0`
+- `POST /api/chats/{peer_id}/read` and `GET /api/chats/{peer_id}/receipts`
 - `POST /api/messages`
 - `GET /healthz`
 

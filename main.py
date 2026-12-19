@@ -1,7 +1,7 @@
-"""Whisper me — minimal FastAPI backend for an end-to-end encrypted chat MVP.
+"""Whisper me — FastAPI backend for an end-to-end encrypted chat MVP.
 
 The server stores account metadata and encrypted message envelopes only. It never
-receives the plaintext message or a user's private RSA key.
+receives message plaintext or a user's private RSA key.
 """
 from __future__ import annotations
 
@@ -32,7 +32,10 @@ from sqlalchemy import (
     and_,
     create_engine,
     desc,
+    func,
+    inspect,
     or_,
+    text,
 )
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
@@ -48,6 +51,11 @@ if len(JWT_SECRET) < 32:
     )
 TOKEN_TTL_DAYS = int(os.getenv("TOKEN_TTL_DAYS", "14"))
 REGISTRATION_CODE = os.getenv("REGISTRATION_CODE", "").strip()
+PRESENCE_ONLINE_SECONDS = max(30, int(os.getenv("PRESENCE_ONLINE_SECONDS", "90")))
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 def normalize_database_url(raw_url: str) -> str:
@@ -78,7 +86,8 @@ class User(Base):
     username = Column(String(32), unique=True, nullable=False, index=True)
     password_hash = Column(String(512), nullable=False)
     public_key = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class Message(Base):
@@ -91,18 +100,40 @@ class Message(Base):
     nonce = Column(String(128), nullable=False)
     key_for_sender = Column(Text, nullable=False)
     key_for_recipient = Column(Text, nullable=False)
-    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    delivered_at = Column(DateTime(timezone=True), nullable=True)
+    read_at = Column(DateTime(timezone=True), nullable=True)
+
+
+def ensure_schema() -> None:
+    """Create new tables and add receipt/presence columns to existing installs."""
+    Base.metadata.create_all(bind=engine)
+    sql_type = "TIMESTAMP WITH TIME ZONE" if engine.dialect.name == "postgresql" else "DATETIME"
+    required_columns = {
+        "users": {"last_seen_at"},
+        "messages": {"delivered_at", "read_at"},
+    }
+    with engine.begin() as connection:
+        inspector = inspect(connection)
+        for table_name, wanted in required_columns.items():
+            existing = {column["name"] for column in inspector.get_columns(table_name)}
+            for column_name in wanted - existing:
+                # Names are fixed above; no user-provided SQL is interpolated here.
+                connection.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {sql_type}")
+                )
+                existing.add(column_name)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    # Schema creation keeps the starter deploy simple. Use Alembic migrations
-    # before evolving a production database schema.
-    Base.metadata.create_all(bind=engine)
+    # Keep the starter deploy simple. Use a versioned migration system before
+    # making larger production schema changes.
+    ensure_schema()
     yield
 
 
-app = FastAPI(title=APP_NAME, version="1.0.0", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="1.1.0", lifespan=lifespan)
 bearer_scheme = HTTPBearer(auto_error=False)
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,32}$")
 
@@ -152,6 +183,10 @@ class MessageBody(BaseModel):
         return value.strip().lower()
 
 
+class ReadBody(BaseModel):
+    message_ids: list[int] = Field(min_length=1, max_length=100)
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
@@ -179,23 +214,36 @@ def decode_b64(value: str, field_name: str) -> bytes:
 
 
 def create_access_token(user: User) -> str:
-    now = datetime.now(timezone.utc)
+    now = utcnow()
     return jwt.encode(
-        {
-            "sub": user.id,
-            "iat": now,
-            "exp": now + timedelta(days=TOKEN_TTL_DAYS),
-        },
+        {"sub": user.id, "iat": now, "exp": now + timedelta(days=TOKEN_TTL_DAYS)},
         JWT_SECRET,
         algorithm="HS256",
     )
 
 
+def iso_utc(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
 def public_user(user: User) -> dict:
+    last_seen = user.last_seen_at
+    if last_seen is not None and last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=timezone.utc)
+    is_online = bool(
+        last_seen is not None
+        and (utcnow() - last_seen).total_seconds() <= PRESENCE_ONLINE_SECONDS
+    )
     return {
         "id": user.id,
         "username": user.username,
         "public_key": user.public_key,
+        "is_online": is_online,
+        "last_seen_at": iso_utc(last_seen),
     }
 
 
@@ -234,12 +282,6 @@ def get_current_user(
     return user
 
 
-def iso_utc(value: datetime) -> str:
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).isoformat()
-
-
 def message_payload(message: Message) -> dict:
     return {
         "id": message.id,
@@ -250,6 +292,8 @@ def message_payload(message: Message) -> dict:
         "key_for_sender": message.key_for_sender,
         "key_for_recipient": message.key_for_recipient,
         "created_at": iso_utc(message.created_at),
+        "delivered_at": iso_utc(message.delivered_at),
+        "read_at": iso_utc(message.read_at),
     }
 
 
@@ -275,6 +319,7 @@ def register(body: RegisterBody, db: Session = Depends(get_db)) -> dict:
         username=body.username,
         password_hash=password_hasher.hash(body.password),
         public_key=public_key,
+        last_seen_at=utcnow(),
     )
     db.add(user)
     try:
@@ -293,12 +338,25 @@ def login(body: LoginBody, db: Session = Depends(get_db)) -> dict:
     user = db.query(User).filter(User.username == body.username).first()
     if user is None or not password_hasher.verify(body.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid username or password")
+    user.last_seen_at = utcnow()
+    db.commit()
+    db.refresh(user)
     return session_payload(user)
 
 
 @app.get("/api/me")
 def me(user: User = Depends(get_current_user)) -> dict:
     return public_user(user)
+
+
+@app.post("/api/presence")
+def heartbeat(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    user.last_seen_at = utcnow()
+    db.commit()
+    return {"ok": True, "last_seen_at": iso_utc(user.last_seen_at)}
 
 
 @app.put("/api/me/public-key")
@@ -404,7 +462,73 @@ def get_messages(
     else:
         messages = query.order_by(desc(Message.id)).limit(limit).all()
         messages.reverse()
+
+    now = utcnow()
+    changed = False
+    for message in messages:
+        if message.recipient_id == user.id and message.delivered_at is None:
+            message.delivered_at = now
+            changed = True
+    if changed:
+        db.commit()
+        for message in messages:
+            db.refresh(message)
     return {"messages": [message_payload(message) for message in messages]}
+
+
+@app.post("/api/chats/{peer_id}/read")
+def mark_read(
+    peer_id: str,
+    body: ReadBody,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    peer = db.get(User, peer_id)
+    if peer is None or peer.id == user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    now = utcnow()
+    if not body.message_ids:
+        return {"ok": True, "updated": 0, "read_at": iso_utc(now)}
+    updated = db.query(Message).filter(
+        Message.sender_id == peer.id,
+        Message.recipient_id == user.id,
+        Message.id.in_(body.message_ids),
+        Message.read_at.is_(None),
+    ).update(
+        {Message.read_at: now, Message.delivered_at: func.coalesce(Message.delivered_at, now)},
+        synchronize_session=False,
+    )
+    db.commit()
+    return {"ok": True, "updated": updated, "read_at": iso_utc(now)}
+
+
+@app.get("/api/chats/{peer_id}/receipts")
+def get_receipts(
+    peer_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict:
+    peer = db.get(User, peer_id)
+    if peer is None or peer.id == user.id:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    messages = (
+        db.query(Message)
+        .filter(Message.sender_id == user.id, Message.recipient_id == peer.id)
+        .order_by(desc(Message.id))
+        .limit(100)
+        .all()
+    )
+    messages.reverse()
+    return {
+        "receipts": [
+            {
+                "id": message.id,
+                "delivered_at": iso_utc(message.delivered_at),
+                "read_at": iso_utc(message.read_at),
+            }
+            for message in messages
+        ]
+    }
 
 
 @app.post("/api/messages", status_code=status.HTTP_201_CREATED)
