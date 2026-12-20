@@ -9,7 +9,7 @@ Starter project for a private, one-to-one text chat: a FastAPI backend for Faabl
 - Username/password accounts; optional invite-only registration through `REGISTRATION_CODE`.
 - Sent/delivered/read receipts and last-seen/online presence. This build does not include push notifications while the app is closed.
 - Android app source under `android/`, plus a GitHub Actions workflow that builds an installable debug APK.
-- **Version 1.2.0:** chat-list previews, message times and unread badges; day separators and delivery/read status in conversations; visible online/last-seen status.
+- **Version 1.3.0:** chat search by username or decrypted latest-message preview, long-press-to-copy message actions, visible loading and retry states, and a jump-to-latest button when new messages arrive while reading older ones. It also includes the 1.2.0 chat previews, timestamps, unread badges, delivery/read states, and presence indicators.
 - The app asks for your deployed server URL the first time it opens; you do **not** need to rebuild it for your Faable URL.
 
 ## Important privacy and security limits
