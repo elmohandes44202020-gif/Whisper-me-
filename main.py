@@ -113,6 +113,7 @@ def ensure_schema() -> None:
         "users": {"last_seen_at"},
         "messages": {"delivered_at", "read_at"},
     }
+    added: dict[str, set[str]] = {}
     with engine.begin() as connection:
         inspector = inspect(connection)
         for table_name, wanted in required_columns.items():
@@ -122,7 +123,16 @@ def ensure_schema() -> None:
                 connection.execute(
                     text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {sql_type}")
                 )
+                added.setdefault(table_name, set()).add(column_name)
                 existing.add(column_name)
+        # Existing rows predate these receipt/presence features; treating their
+        # old message state as already delivered/read avoids fake unread badges.
+        if "last_seen_at" in added.get("users", set()):
+            connection.execute(text("UPDATE users SET last_seen_at = created_at WHERE last_seen_at IS NULL"))
+        if "delivered_at" in added.get("messages", set()):
+            connection.execute(text("UPDATE messages SET delivered_at = created_at WHERE delivered_at IS NULL"))
+        if "read_at" in added.get("messages", set()):
+            connection.execute(text("UPDATE messages SET read_at = created_at WHERE read_at IS NULL"))
 
 
 @asynccontextmanager
@@ -133,7 +143,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title=APP_NAME, version="1.1.0", lifespan=lifespan)
+app = FastAPI(title=APP_NAME, version="1.2.0", lifespan=lifespan)
 bearer_scheme = HTTPBearer(auto_error=False)
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,32}$")
 
@@ -422,6 +432,13 @@ def list_chats(
         return {"chats": []}
     peers = db.query(User).filter(User.id.in_(list(latest_by_peer))).all()
     peer_by_id = {peer.id: peer for peer in peers}
+    unread_rows = (
+        db.query(Message.sender_id, func.count(Message.id))
+        .filter(Message.recipient_id == user.id, Message.read_at.is_(None))
+        .group_by(Message.sender_id)
+        .all()
+    )
+    unread_by_peer = {sender_id: count for sender_id, count in unread_rows}
     chats = []
     for peer_id, last_message in latest_by_peer.items():
         peer = peer_by_id.get(peer_id)
@@ -433,6 +450,8 @@ def list_chats(
                 "last_message_id": last_message.id,
                 "last_message_at": iso_utc(last_message.created_at),
                 "last_message_sender_id": last_message.sender_id,
+                "last_message": message_payload(last_message),
+                "unread_count": unread_by_peer.get(peer_id, 0),
             }
         )
     chats.sort(key=lambda item: item["last_message_id"], reverse=True)

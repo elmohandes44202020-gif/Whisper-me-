@@ -9,6 +9,7 @@ Starter project for a private, one-to-one text chat: a FastAPI backend for Faabl
 - Username/password accounts; optional invite-only registration through `REGISTRATION_CODE`.
 - Sent/delivered/read receipts and last-seen/online presence. This build does not include push notifications while the app is closed.
 - Android app source under `android/`, plus a GitHub Actions workflow that builds an installable debug APK.
+- **Version 1.2.0:** chat-list previews, message times and unread badges; day separators and delivery/read status in conversations; visible online/last-seen status.
 - The app asks for your deployed server URL the first time it opens; you do **not** need to rebuild it for your Faable URL.
 
 ## Important privacy and security limits
@@ -63,6 +64,10 @@ The APK is created at `android/app/build/outputs/apk/debug/app-debug.apk`. It is
 2. Create an account (use the optional registration code if the server owner configured one) or log in.
 3. To start a chat, enter the other person's exact username. They also need an account on the same server.
 4. Use the lock/fingerprint button in a chat to compare fingerprints out-of-band.
+
+### Updating from an earlier APK
+
+Install the new APK over the existing app. **Do not uninstall the old app or clear its data**: the private encryption key is stored locally, and deleting app data would make older encrypted messages unreadable. If you use an existing Faable deployment, publish this project's updated `main.py` to its connected GitHub repository and let Faable redeploy it; the new chat summaries, read receipts, and presence fields need the updated backend. No Firebase or push-notification setup is required.
 
 ## Local backend development
 
